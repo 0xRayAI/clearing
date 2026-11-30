@@ -1131,6 +1131,45 @@ mod tests {
     }
 
     #[test]
+    fn settle_reopens_when_the_balance_read_fails() {
+        let mut spend = open_vault();
+        callback_env(vec![balance_result(1_000)]);
+        let _ = spend.on_withdraw_check(shop(), U128(50));
+        assert_eq!(spend.get_withdraw_inflight().0, 50);
+        set_owner_deposit(3, ONE_YOCTO);
+        let _settle = spend.settle();
+        callback_env(vec![PromiseResult::Failed]);
+        spend.on_settle();
+        assert_eq!(spend.get_withdraw_inflight().0, 50);
+        assert_eq!(spend.get_spent().0, 0);
+        assert_eq!(spend.get_reserved().0, 0);
+        assert_eq!(
+            spend.withdraw_pending.as_ref().unwrap().stage,
+            PendingStage::Outgoing
+        );
+        assert!(spend.pay_pending.is_none());
+    }
+
+    #[test]
+    fn settle_reopens_when_the_balance_body_is_not_a_u128() {
+        let mut spend = open_vault();
+        callback_env(vec![balance_result(1_000)]);
+        let _ = spend.on_withdraw_check(shop(), U128(50));
+        set_owner_deposit(3, ONE_YOCTO);
+        let _settle = spend.settle();
+        callback_env(vec![PromiseResult::Successful(b"no".to_vec())]);
+        spend.on_settle();
+        assert_eq!(spend.get_withdraw_inflight().0, 50);
+        assert_eq!(spend.get_spent().0, 0);
+        assert_eq!(spend.get_reserved().0, 0);
+        assert_eq!(
+            spend.withdraw_pending.as_ref().unwrap().stage,
+            PendingStage::Outgoing
+        );
+        assert!(spend.pay_pending.is_none());
+    }
+
+    #[test]
     fn settle_restores_a_stuck_withdraw_once() {
         let mut spend = open_vault();
         callback_env(vec![balance_result(1_000)]);
