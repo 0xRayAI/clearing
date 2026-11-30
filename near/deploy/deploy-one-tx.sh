@@ -50,7 +50,7 @@ near_bin="${NEAR_BIN:-near}"
 set -- \
   "$near_bin" transaction construct-transaction "$account" "$account" \
   add-action deploy-contract use-file "$wasm" with-init-call new json-args "$args" \
-  prepaid-gas 100 Tgas attached-deposit 0 NEAR \
+  prepaid-gas "100 Tgas" attached-deposit "0 NEAR" \
   add-action delete-key "$public_key" \
   skip network-config "$network"
 
