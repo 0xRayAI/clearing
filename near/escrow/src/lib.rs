@@ -288,7 +288,8 @@ impl Escrow {
             },
         );
         env::log_str(&format!("escrow:opened|id={id}|price={price}"));
-        // store::LookupMap writes on flush. Measure the new row after that.
+        // LookupMap writes on flush. LookupSet::insert already wrote the nonce.
+        // Measure both before charging the opener.
         self.deals.flush();
         charge_storage(before);
         id
@@ -815,6 +816,13 @@ impl Escrow {
         );
     }
 
+    /// Records a signed action. `LookupSet::insert` writes the row
+    /// immediately, so `open`'s storage charge includes that nonce. Later
+    /// nonces (`fund`, `deliver`, `accept`, `dispute`, `settle`) are not
+    /// billed to the caller. `fund` is an `ft_on_transfer` and cannot ask
+    /// the token contract for extra NEAR. The operator keeps liquid NEAR on
+    /// the account for those rows. A withdraw's `ft_transfer` still needs 1
+    /// yoctoNEAR of liquid balance.
     fn commit_nonce(&mut self, deal_id: u64, action: &str, nonce: &str) {
         let key = format!("{deal_id}|{action}|{nonce}");
         require!(self.used.insert(key), "replayed signature");
@@ -1518,6 +1526,63 @@ mod tests {
             );
         }));
         assert!(arbiter_is_contract.is_err());
+    }
+
+    #[test]
+    fn open_writes_the_nonce_before_it_charges_storage() {
+        let mut escrow = contract();
+        let payload = open_payload(&key(2), PRICE);
+        let before = env::storage_usage();
+        open_deal(&mut escrow, &payload, "nonceopen00000001");
+        assert!(env::storage_usage() > before);
+        assert!(escrow.used.contains(&"0|open|nonceopen00000001".to_string()));
+        let replay = catch_unwind(AssertUnwindSafe(|| {
+            escrow.commit_nonce(0, "open", "nonceopen00000001");
+        }));
+        assert!(replay.is_err());
+    }
+
+    #[test]
+    fn settle_reopens_when_the_balance_read_fails() {
+        let mut escrow = contract();
+        let payload = open_payload(&key(2), PRICE);
+        open_deal(&mut escrow, &payload, "nonceopen00000001");
+        fund(&mut escrow, 1, PRICE, 1);
+        deliver(&mut escrow, 1, 10, "noncedeliver000001");
+        accept(&mut escrow, 1, 20, "nonceaccept0000001");
+        set_caller_deposit(creator(), 30, ONE_YOCTO);
+        let _promise = escrow.withdraw();
+        set_caller_deposit(creator(), 40, ONE_YOCTO);
+        let _settle = escrow.settle_pending();
+        set_callback(41, PromiseResult::Failed);
+        escrow.on_settle(creator());
+        let pending = escrow.get_pending(creator()).expect("pending");
+        assert_eq!(pending.stage, PendingStage::Outgoing);
+        assert_eq!(pending.amount, PRICE);
+        assert_eq!(pending.account, creator());
+        assert_eq!(escrow.get_balance(creator()).0, 0);
+        assert_eq!(escrow.accounted, PRICE);
+    }
+
+    #[test]
+    fn settle_reopens_when_the_balance_body_is_not_a_u128() {
+        let mut escrow = contract();
+        let payload = open_payload(&key(2), PRICE);
+        open_deal(&mut escrow, &payload, "nonceopen00000001");
+        fund(&mut escrow, 1, PRICE, 1);
+        deliver(&mut escrow, 1, 10, "noncedeliver000001");
+        accept(&mut escrow, 1, 20, "nonceaccept0000001");
+        set_caller_deposit(creator(), 30, ONE_YOCTO);
+        let _promise = escrow.withdraw();
+        set_caller_deposit(creator(), 40, ONE_YOCTO);
+        let _settle = escrow.settle_pending();
+        set_callback(41, PromiseResult::Successful(b"no".to_vec()));
+        escrow.on_settle(creator());
+        let pending = escrow.get_pending(creator()).expect("pending");
+        assert_eq!(pending.stage, PendingStage::Outgoing);
+        assert_eq!(pending.amount, PRICE);
+        assert_eq!(escrow.get_balance(creator()).0, 0);
+        assert_eq!(escrow.accounted, PRICE);
     }
 
     #[test]
