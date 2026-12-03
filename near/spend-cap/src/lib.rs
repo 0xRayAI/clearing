@@ -360,6 +360,10 @@ impl SpendVault {
         let available = balance.saturating_sub(held);
         require!(amount.0 <= available, "withdraw exceeds available balance");
         require!(self.withdraw_pending.is_none(), "withdraw in flight");
+        require!(
+            self.pay_pending.is_none() && self.reserved == 0,
+            "payment in flight"
+        );
         self.withdraw_inflight = self
             .withdraw_inflight
             .checked_add(amount.0)
@@ -398,10 +402,12 @@ impl SpendVault {
         ok
     }
 
-    /// Reconcile a stuck pay or withdraw. Does not transfer.
-    /// A stuck pay is counted against the budget so it cannot be sent again.
-    /// A stuck withdraw hold is cleared when the token balance shows the
-    /// amount is still here, or when that balance has already dropped by it.
+    /// Reconcile one stuck pay or one stuck withdraw. Does not transfer.
+    /// A pay and a withdraw are not in flight together, and one balance read
+    /// does not clear both. A stuck pay is counted against the budget so it
+    /// cannot be sent again. A stuck withdraw hold is cleared when the token
+    /// balance shows the amount is still here, or when that balance has
+    /// already dropped by it.
     #[payable]
     pub fn settle(&mut self) -> Promise {
         self.assert_owner();
@@ -419,6 +425,7 @@ impl SpendVault {
             .as_ref()
             .is_some_and(|pending| pending.stage == PendingStage::Outgoing);
         require!(pay_stuck || withdraw_stuck, "nothing pending");
+        require!(!(pay_stuck && withdraw_stuck), "one transfer at a time");
         if let Some(pending) = self.pay_pending.as_mut() {
             if pending.stage == PendingStage::Outgoing {
                 pending.stage = PendingStage::Settling;
@@ -456,6 +463,18 @@ impl SpendVault {
                 return;
             }
         };
+        let pay_settling = self
+            .pay_pending
+            .as_ref()
+            .is_some_and(|pending| pending.stage == PendingStage::Settling);
+        let withdraw_settling = self
+            .withdraw_pending
+            .as_ref()
+            .is_some_and(|pending| pending.stage == PendingStage::Settling);
+        if pay_settling && withdraw_settling {
+            self.reopen_pending();
+            return;
+        }
         if let Some(pending) = self.pay_pending.clone() {
             if pending.stage == PendingStage::Settling {
                 if !self.try_commit(pending.amount) {
@@ -611,6 +630,10 @@ impl SpendVault {
                 require!(
                     self.reserved == 0 && self.pay_pending.is_none(),
                     "payment in flight"
+                );
+                require!(
+                    self.withdraw_pending.is_none() && self.withdraw_inflight == 0,
+                    "withdraw in flight"
                 );
                 self.reserve(amount);
                 self.pay_pending = Some(Pending {
@@ -900,15 +923,22 @@ mod tests {
         let mut spend = open_vault();
         spend.reserved = 400;
         callback_env(vec![balance_result(1_000)]);
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            spend.on_withdraw_check(shop(), U128(601));
+        let while_pay = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            spend.on_withdraw_check(shop(), U128(600));
         }));
-        assert!(caught.is_err());
+        assert!(while_pay.is_err());
+        assert_eq!(spend.get_withdraw_inflight().0, 0);
+        spend.reserved = 0;
+        callback_env(vec![balance_result(1_000)]);
+        let over = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            spend.on_withdraw_check(shop(), U128(1_001));
+        }));
+        assert!(over.is_err());
         assert_eq!(spend.get_withdraw_inflight().0, 0);
         callback_env(vec![balance_result(1_000)]);
-        let _ = spend.on_withdraw_check(shop(), U128(600));
-        assert_eq!(spend.get_withdraw_inflight().0, 600);
-        assert_eq!(spend.get_reserved().0, 400);
+        let _ = spend.on_withdraw_check(shop(), U128(1_000));
+        assert_eq!(spend.get_withdraw_inflight().0, 1_000);
+        assert_eq!(spend.get_reserved().0, 0);
     }
 
     #[test]
@@ -1304,5 +1334,71 @@ mod tests {
         assert!(again.is_err());
         assert_eq!(spend.get_spent().0, 400_000);
         assert_eq!(spend.get_reserved().0, 0);
+    }
+
+    #[test]
+    fn pay_rejects_while_a_withdraw_is_in_flight() {
+        let mut spend = open_vault();
+        callback_env(vec![balance_result(1_000)]);
+        let _ = spend.on_withdraw_check(shop(), U128(50));
+        assert!(spend.withdraw_pending.is_some());
+        set_owner(2);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            spend.pay(shop(), U128(10), "nonce-while-withdraw".to_string());
+        }));
+        assert!(caught.is_err());
+        assert!(spend.pay_pending.is_none());
+        assert_eq!(spend.get_reserved().0, 0);
+        assert!(spend.withdraw_pending.is_some());
+        assert_eq!(spend.get_withdraw_inflight().0, 50);
+    }
+
+    #[test]
+    fn withdraw_check_rejects_while_a_pay_is_in_flight() {
+        let mut spend = open_vault();
+        set_owner(1);
+        let first = spend.pay(shop(), U128(400_000), "nonce-while-pay".to_string());
+        assert!(matches!(first, PromiseOrValue::Promise(_)));
+        callback_env(vec![balance_result(1_000)]);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            spend.on_withdraw_check(shop(), U128(50));
+        }));
+        assert!(caught.is_err());
+        assert!(spend.withdraw_pending.is_none());
+        assert_eq!(spend.get_withdraw_inflight().0, 0);
+        assert!(spend.pay_pending.is_some());
+        assert_eq!(spend.get_reserved().0, 400_000);
+    }
+
+    #[test]
+    fn settle_reopens_when_a_pay_and_a_withdraw_are_both_settling() {
+        let mut spend = open_vault();
+        spend.reserved = 10;
+        spend.withdraw_inflight = 10;
+        spend.pay_pending = Some(Pending {
+            account: shop(),
+            amount: 10,
+            stage: PendingStage::Settling,
+            noted_balance: None,
+        });
+        spend.withdraw_pending = Some(Pending {
+            account: owner(),
+            amount: 10,
+            stage: PendingStage::Settling,
+            noted_balance: Some(100),
+        });
+        callback_env(vec![balance_result(90)]);
+        spend.on_settle();
+        assert_eq!(
+            spend.pay_pending.as_ref().unwrap().stage,
+            PendingStage::Outgoing
+        );
+        assert_eq!(
+            spend.withdraw_pending.as_ref().unwrap().stage,
+            PendingStage::Outgoing
+        );
+        assert_eq!(spend.get_reserved().0, 10);
+        assert_eq!(spend.get_spent().0, 0);
+        assert_eq!(spend.get_withdraw_inflight().0, 10);
     }
 }

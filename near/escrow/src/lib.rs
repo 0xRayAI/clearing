@@ -55,9 +55,10 @@ pub const FEE_BPS: u16 = 0;
 const GAS_FT_TRANSFER: Gas = Gas::from_tgas(20);
 const GAS_FT_BALANCE: Gas = Gas::from_tgas(10);
 const GAS_ON_WITHDRAW: Gas = Gas::from_tgas(20);
+const GAS_ON_WITHDRAW_LOCK: Gas = Gas::from_tgas(60);
 const GAS_ON_SETTLE: Gas = Gas::from_tgas(30);
-/// `ft_transfer` plus the callback, with room for the host.
-const MIN_GAS_WITHDRAW: Gas = Gas::from_tgas(80);
+/// Balance read, then `ft_transfer` and the callback, with room for the host.
+const MIN_GAS_WITHDRAW: Gas = Gas::from_tgas(120);
 /// Balance read plus `on_settle`.
 const MIN_GAS_SETTLE: Gas = Gas::from_tgas(50);
 const ONE_YOCTO: NearToken = NearToken::from_yoctonear(1);
@@ -128,12 +129,17 @@ pub enum PendingStage {
 }
 
 /// One in-flight withdraw. `settle` reads it once and then removes it.
+/// `noted_accounted` is `accounted` at the debit. `noted_balance` is the token
+/// balance after that debit and before `ft_transfer`. A fresh account is
+/// required. This layout does not match a contract initialized without these fields.
 #[near(serializers = [borsh, json])]
 #[derive(Clone, Debug)]
 pub struct Pending {
     pub account: AccountId,
     pub amount: u128,
     pub stage: PendingStage,
+    pub noted_accounted: u128,
+    pub noted_balance: Option<u128>,
 }
 
 #[derive(Deserialize)]
@@ -540,15 +546,16 @@ impl Escrow {
         self.deals.insert(deal_id, deal);
     }
 
-    /// Pay the caller's balance out. The balance row is removed first. On a
-    /// failed `ft_transfer` the callback writes the amount back. If that
-    /// callback never runs, `settle` restores it once. Attach at least 80 TGas.
+    /// Pay the caller's balance out. The balance row is removed first. The
+    /// token balance is read before `ft_transfer`. On a failed transfer the
+    /// callback writes the amount back. A successful callback does that even
+    /// while `settle` is in progress. Attach at least 120 TGas.
     #[payable]
     pub fn withdraw(&mut self) -> Promise {
         require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yoctoNEAR");
         require!(
             env::prepaid_gas() >= MIN_GAS_WITHDRAW,
-            "attach at least 80 TGas"
+            "attach at least 120 TGas"
         );
         let caller = env::predecessor_account_id();
         let amount = self.balances.get(&caller).copied().unwrap_or(0);
@@ -559,30 +566,86 @@ impl Escrow {
             account: caller.clone(),
             amount,
             stage: PendingStage::Outgoing,
+            noted_accounted: self.accounted,
+            noted_balance: None,
         });
         ext_ft::ext(self.token_id.clone())
-            .with_attached_deposit(ONE_YOCTO)
-            .with_static_gas(GAS_FT_TRANSFER)
-            .ft_transfer(
-                caller.clone(),
-                U128(amount),
-                Some("escrow withdraw".to_string()),
-            )
+            .with_static_gas(GAS_FT_BALANCE)
+            .ft_balance_of(env::current_account_id())
             .then(
                 Self::ext(env::current_account_id())
-                    .with_static_gas(GAS_ON_WITHDRAW)
-                    .on_withdraw_resolve(caller, U128(amount)),
+                    .with_static_gas(GAS_ON_WITHDRAW_LOCK)
+                    .on_withdraw_locked(caller, U128(amount)),
             )
     }
 
+    /// Records the token balance, then sends the transfer. A failed or
+    /// unreadable balance read restores the credit and does not transfer.
+    /// A settle already in progress does not start a second transfer.
+    #[private]
+    pub fn on_withdraw_locked(
+        &mut self,
+        account_id: AccountId,
+        amount: U128,
+    ) -> PromiseOrValue<()> {
+        let Some(mut pending) = self.pending.clone() else {
+            return PromiseOrValue::Value(());
+        };
+        if pending.stage != PendingStage::Outgoing
+            || pending.account != account_id
+            || pending.amount != amount.0
+            || pending.noted_balance.is_some()
+        {
+            return PromiseOrValue::Value(());
+        }
+        let token_balance = match env::promise_result(0) {
+            PromiseResult::Successful(bytes) => {
+                match near_sdk::serde_json::from_slice::<U128>(&bytes) {
+                    Ok(value) => value.0,
+                    Err(_) => {
+                        self.pending = None;
+                        if !self.restore(&account_id, pending.amount) {
+                            self.pending = Some(pending);
+                        }
+                        return PromiseOrValue::Value(());
+                    }
+                }
+            }
+            _ => {
+                self.pending = None;
+                if !self.restore(&account_id, pending.amount) {
+                    self.pending = Some(pending);
+                }
+                return PromiseOrValue::Value(());
+            }
+        };
+        pending.noted_balance = Some(token_balance);
+        self.pending = Some(pending);
+        PromiseOrValue::Promise(
+            ext_ft::ext(self.token_id.clone())
+                .with_attached_deposit(ONE_YOCTO)
+                .with_static_gas(GAS_FT_TRANSFER)
+                .ft_transfer(
+                    account_id.clone(),
+                    amount,
+                    Some("escrow withdraw".to_string()),
+                )
+                .then(
+                    Self::ext(env::current_account_id())
+                        .with_static_gas(GAS_ON_WITHDRAW)
+                        .on_withdraw_resolve(account_id, amount),
+                ),
+        )
+    }
+
     /// Restores `amount` when the transfer receipt did not succeed.
-    /// A missing pending, or a settle already in progress, is left alone.
+    /// A success applies while the row is `Outgoing` or `Settling`.
     #[private]
     pub fn on_withdraw_resolve(&mut self, account_id: AccountId, amount: U128) {
         let Some(pending) = self.pending.clone() else {
             return;
         };
-        if pending.stage != PendingStage::Outgoing
+        if (pending.stage != PendingStage::Outgoing && pending.stage != PendingStage::Settling)
             || pending.account != account_id
             || pending.amount != amount.0
         {
@@ -599,9 +662,11 @@ impl Escrow {
         }
     }
 
-    /// Reconcile one stuck withdraw. Does not transfer. Restores the internal
-    /// credit when the token balance still covers every accounted liability.
-    /// Otherwise the tokens already left, and the credit stays off.
+    /// Reconcile one stuck withdraw. Does not transfer. Restores the credit
+    /// only when the token balance still equals the pre-transfer snapshot,
+    /// plus deposits recorded after the debit. An exact drop of this amount
+    /// leaves the credit off. Any other balance clears the slot and does not
+    /// restore. A transfer that never started is restored.
     #[payable]
     pub fn settle_pending(&mut self) -> Promise {
         require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yoctoNEAR");
@@ -635,7 +700,8 @@ impl Escrow {
     }
 
     /// Applies `settle` once. A failed balance read puts the pending back.
-    /// One withdraw is in flight, so this amount is the only shortfall match.
+    /// The comparison is the pre-transfer snapshot, not the live `accounted`
+    /// figure. One withdraw is in flight.
     #[private]
     pub fn on_settle(&mut self, account_id: AccountId) {
         let Some(pending) = self
@@ -663,23 +729,32 @@ impl Escrow {
                 return;
             }
         };
-        let shortfall = self.accounted.saturating_sub(token_balance);
-        if shortfall != 0 && shortfall != pending.amount {
-            self.reopen_pending(account_id, pending);
+        let Some(noted) = pending.noted_balance else {
+            self.pending = None;
+            if !self.restore(&account_id, pending.amount) {
+                self.reopen_pending(account_id, pending);
+            }
+            return;
+        };
+        let growth = self.accounted.saturating_sub(pending.noted_accounted);
+        let base = noted.saturating_add(growth);
+        if base >= pending.amount && token_balance == base - pending.amount {
+            self.pending = None;
+            self.accounted = self.accounted.saturating_sub(pending.amount);
+            env::log_str(&format!(
+                "escrow:settled|account={account_id}|amount={}",
+                pending.amount
+            ));
             return;
         }
-        self.pending = None;
-        if shortfall == 0 {
+        if token_balance == base {
+            self.pending = None;
             if !self.restore(&account_id, pending.amount) {
                 self.reopen_pending(account_id, pending);
             }
             return;
         }
-        self.accounted = self.accounted.saturating_sub(pending.amount);
-        env::log_str(&format!(
-            "escrow:settled|account={account_id}|amount={}",
-            pending.amount
-        ));
+        self.pending = None;
     }
 
     pub fn get_pending(&self, account_id: AccountId) -> Option<Pending> {
@@ -1617,6 +1692,12 @@ mod tests {
         assert_eq!(pending.amount, PRICE);
         assert_eq!(pending.stage, PendingStage::Outgoing);
         assert_eq!(pending.account, creator());
+        set_callback(31, balance_result(PRICE));
+        let _locked = escrow.on_withdraw_locked(creator(), U128(PRICE));
+        assert_eq!(
+            escrow.get_pending(creator()).expect("noted").noted_balance,
+            Some(PRICE)
+        );
 
         set_caller_deposit(creator(), 40, ONE_YOCTO);
         let _settle = escrow.settle_pending();
@@ -1646,6 +1727,8 @@ mod tests {
         accept(&mut escrow, 1, 20, "nonceaccept0000001");
         set_caller_deposit(creator(), 30, ONE_YOCTO);
         let _promise = escrow.withdraw();
+        set_callback(31, balance_result(PRICE));
+        let _locked = escrow.on_withdraw_locked(creator(), U128(PRICE));
         set_caller_deposit(creator(), 40, ONE_YOCTO);
         let _settle = escrow.settle_pending();
         set_callback(41, balance_result(0));
@@ -1693,8 +1776,10 @@ mod tests {
         let _creator = escrow.withdraw();
         assert_eq!(escrow.get_balance(creator()).0, 0);
         assert_eq!(escrow.get_pending(creator()).expect("pending").amount, 500_000);
+        set_callback(21, balance_result(PRICE));
+        let _locked = escrow.on_withdraw_locked(creator(), U128(500_000));
 
-        set_caller_deposit(client(), 21, ONE_YOCTO);
+        set_caller_deposit(client(), 22, ONE_YOCTO);
         let blocked = catch_unwind(AssertUnwindSafe(|| escrow.withdraw()));
         assert!(blocked.is_err());
         assert_eq!(escrow.get_balance(client()).0, 500_000);
@@ -1716,5 +1801,82 @@ mod tests {
         assert_eq!(escrow.get_balance(client()).0, 0);
         assert_eq!(escrow.get_pending(client()).expect("pending").amount, 500_000);
         assert!(escrow.get_pending(creator()).is_none());
+    }
+
+    #[test]
+    fn a_failed_balance_read_restores_the_credit_and_does_not_transfer() {
+        let mut escrow = contract();
+        let payload = open_payload(&key(2), PRICE);
+        open_deal(&mut escrow, &payload, "nonceopen00000001");
+        fund(&mut escrow, 1, PRICE, 1);
+        deliver(&mut escrow, 1, 10, "noncedeliver000001");
+        accept(&mut escrow, 1, 20, "nonceaccept0000001");
+        set_caller_deposit(creator(), 30, ONE_YOCTO);
+        let _promise = escrow.withdraw();
+        set_callback(31, PromiseResult::Failed);
+        let locked = escrow.on_withdraw_locked(creator(), U128(PRICE));
+        assert!(matches!(locked, PromiseOrValue::Value(())));
+        assert!(escrow.get_pending(creator()).is_none());
+        assert_eq!(escrow.get_balance(creator()).0, PRICE);
+        assert_eq!(escrow.accounted, PRICE);
+    }
+
+    #[test]
+    fn a_successful_callback_applies_while_settle_is_in_progress() {
+        let mut escrow = contract();
+        let payload = open_payload(&key(2), PRICE);
+        open_deal(&mut escrow, &payload, "nonceopen00000001");
+        fund(&mut escrow, 1, PRICE, 1);
+        deliver(&mut escrow, 1, 10, "noncedeliver000001");
+        accept(&mut escrow, 1, 20, "nonceaccept0000001");
+        set_caller_deposit(creator(), 30, ONE_YOCTO);
+        let _promise = escrow.withdraw();
+        set_callback(31, balance_result(PRICE));
+        let _locked = escrow.on_withdraw_locked(creator(), U128(PRICE));
+        set_caller_deposit(creator(), 40, ONE_YOCTO);
+        let _settle = escrow.settle_pending();
+        assert_eq!(
+            escrow.get_pending(creator()).expect("settling").stage,
+            PendingStage::Settling
+        );
+        set_callback(41, PromiseResult::Successful(Vec::new()));
+        escrow.on_withdraw_resolve(creator(), U128(PRICE));
+        assert!(escrow.get_pending(creator()).is_none());
+        assert_eq!(escrow.get_balance(creator()).0, 0);
+        assert_eq!(escrow.accounted, 0);
+        set_callback(42, balance_result(PRICE));
+        escrow.on_settle(creator());
+        assert_eq!(escrow.get_balance(creator()).0, 0);
+        assert_eq!(escrow.accounted, 0);
+    }
+
+    #[test]
+    fn settle_clears_an_unmatched_balance_without_a_credit() {
+        let mut escrow = contract();
+        let payload = open_payload(&key(2), PRICE);
+        open_deal(&mut escrow, &payload, "nonceopen00000001");
+        fund(&mut escrow, 1, PRICE, 1);
+        let nonce = "noncesettle0000001";
+        let body = "5000";
+        let creator_sig = sign(&key(1), &message(1, "settle", nonce, body));
+        let client_sig = sign(&key(2), &message(1, "settle", nonce, body));
+        set_caller("anyone.testnet".parse().unwrap(), 10);
+        escrow.settle(1, nonce.to_string(), 5_000, creator_sig, client_sig);
+        set_caller_deposit(creator(), 20, ONE_YOCTO);
+        let _creator = escrow.withdraw();
+        set_callback(21, balance_result(PRICE));
+        let _locked = escrow.on_withdraw_locked(creator(), U128(500_000));
+        set_caller_deposit(creator(), 30, ONE_YOCTO);
+        let _settle = escrow.settle_pending();
+        set_callback(31, balance_result(700_000));
+        escrow.on_settle(creator());
+        assert!(escrow.get_pending(creator()).is_none());
+        assert_eq!(escrow.get_balance(creator()).0, 0);
+        assert_eq!(escrow.accounted, PRICE);
+        assert_eq!(escrow.get_balance(client()).0, 500_000);
+        set_caller_deposit(client(), 40, ONE_YOCTO);
+        let _client = escrow.withdraw();
+        assert_eq!(escrow.get_balance(client()).0, 0);
+        assert_eq!(escrow.get_pending(client()).expect("client").amount, 500_000);
     }
 }
