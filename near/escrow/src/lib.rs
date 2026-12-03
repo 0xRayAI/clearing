@@ -662,11 +662,11 @@ impl Escrow {
         }
     }
 
-    /// Reconcile one stuck withdraw. Does not transfer. Restores the credit
-    /// only when the token balance still equals the pre-transfer snapshot,
-    /// plus deposits recorded after the debit. An exact drop of this amount
-    /// leaves the credit off. Any other balance clears the slot and does not
-    /// restore. A transfer that never started is restored.
+    /// Reconcile one stuck withdraw. Does not transfer. After the transfer
+    /// was scheduled, a balance read does not restore the credit. An exact
+    /// drop of this amount leaves the credit off and subtracts `accounted`.
+    /// Any other balance, including the pre-transfer snapshot, clears the
+    /// slot and does not restore. A transfer that never started is restored.
     #[payable]
     pub fn settle_pending(&mut self) -> Promise {
         require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yoctoNEAR");
@@ -701,7 +701,8 @@ impl Escrow {
 
     /// Applies `settle` once. A failed balance read puts the pending back.
     /// The comparison is the pre-transfer snapshot, not the live `accounted`
-    /// figure. One withdraw is in flight.
+    /// figure. Once that snapshot is stored, a later balance that still
+    /// equals it does not restore the credit. The transfer callback does.
     #[private]
     pub fn on_settle(&mut self, account_id: AccountId) {
         let Some(pending) = self
@@ -745,13 +746,6 @@ impl Escrow {
                 "escrow:settled|account={account_id}|amount={}",
                 pending.amount
             ));
-            return;
-        }
-        if token_balance == base {
-            self.pending = None;
-            if !self.restore(&account_id, pending.amount) {
-                self.reopen_pending(account_id, pending);
-            }
             return;
         }
         self.pending = None;
@@ -1678,7 +1672,7 @@ mod tests {
     }
 
     #[test]
-    fn settle_restores_a_stuck_pending_once() {
+    fn settle_clears_a_snapshot_match_without_a_credit() {
         let mut escrow = contract();
         let payload = open_payload(&key(2), PRICE);
         open_deal(&mut escrow, &payload, "nonceopen00000001");
@@ -1703,17 +1697,42 @@ mod tests {
         let _settle = escrow.settle_pending();
         set_callback(41, balance_result(PRICE));
         escrow.on_settle(creator());
-        assert_eq!(escrow.get_balance(creator()).0, PRICE);
+        assert_eq!(escrow.get_balance(creator()).0, 0);
         assert!(escrow.get_pending(creator()).is_none());
+        assert_eq!(escrow.accounted, PRICE);
 
         set_callback(42, balance_result(PRICE));
         escrow.on_settle(creator());
-        assert_eq!(escrow.get_balance(creator()).0, PRICE);
+        assert_eq!(escrow.get_balance(creator()).0, 0);
+        assert_eq!(escrow.accounted, PRICE);
 
         set_caller_deposit(creator(), 43, ONE_YOCTO);
         let again = catch_unwind(AssertUnwindSafe(|| escrow.settle_pending()));
         assert!(again.is_err());
+        assert_eq!(escrow.get_balance(creator()).0, 0);
+        assert_eq!(escrow.accounted, PRICE);
+    }
+
+    #[test]
+    fn a_failed_transfer_callback_restores_after_the_snapshot() {
+        let mut escrow = contract();
+        let payload = open_payload(&key(2), PRICE);
+        open_deal(&mut escrow, &payload, "nonceopen00000001");
+        fund(&mut escrow, 1, PRICE, 1);
+        deliver(&mut escrow, 1, 10, "noncedeliver000001");
+        accept(&mut escrow, 1, 20, "nonceaccept0000001");
+        set_caller_deposit(creator(), 30, ONE_YOCTO);
+        let _promise = escrow.withdraw();
+        set_callback(31, balance_result(PRICE));
+        let _locked = escrow.on_withdraw_locked(creator(), U128(PRICE));
+        assert_eq!(
+            escrow.get_pending(creator()).expect("noted").noted_balance,
+            Some(PRICE)
+        );
+        set_callback(32, PromiseResult::Failed);
+        escrow.on_withdraw_resolve(creator(), U128(PRICE));
         assert_eq!(escrow.get_balance(creator()).0, PRICE);
+        assert!(escrow.get_pending(creator()).is_none());
         assert_eq!(escrow.accounted, PRICE);
     }
 
